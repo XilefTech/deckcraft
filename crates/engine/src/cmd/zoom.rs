@@ -112,11 +112,29 @@ fn zoom(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let back = bool_or(p, "returnToZoom", kind != "slide");
     let size = doc.slide_size;
-    // Pictures of the targets, about 480 px wide.
-    let scale = (480.0 / size.width.max(1.0)).clamp(0.05, 4.0);
+    let summary = kind == "summary";
+    let first_target = targets.iter().map(|t| t.index).min().unwrap_or(0);
+    // Tile boxes first: each thumbnail is a picture of the whole target slide, so its resolution
+    // must fit the size the tile is shown at, or enlarging a tile or presenting on a high-DPI
+    // screen stretches it blurry. A show never draws wider than its texture limit (4096 px), so a
+    // thumbnail as wide as its box does at that limit stays sharp however the tile is scaled.
+    let aspect = size.width / size.height.max(1.0);
+    let area = if summary {
+        Xfrm::new(size.width * 0.06, size.height * 0.26, size.width * 0.88, size.height * 0.66)
+    } else if targets.len() == 1 {
+        Xfrm::new(size.width * 0.5, size.height * 0.5, size.width * 0.45, size.height * 0.45)
+    } else {
+        Xfrm::new(size.width * 0.08, size.height * 0.12, size.width * 0.84, size.height * 0.8)
+    };
+    let boxes = grid(targets.len(), area, aspect);
+    // 4096 px is the show's widest texture; never below the old 480 px, and within the clamp the
+    // renderer's picture export already uses.
     let pictures: Vec<(Vec<u8>, String)> = targets
         .iter()
-        .map(|t| {
+        .zip(&boxes)
+        .map(|(t, b)| {
+            let want_w = (b.w * 4096.0 / size.width.max(1.0)).max(480.0);
+            let scale = (want_w / size.width.max(1.0)).clamp(0.05, 4.0);
             let (png, _, _) = super::file::render_png(doc, t.index, scale, false);
             let title = doc.slides.get(t.index).map(|sl| sl.title()).unwrap_or_default();
             let label =
@@ -124,18 +142,7 @@ fn zoom(s: &mut Session, p: &Value) -> Result<Value> {
             (png, label)
         })
         .collect();
-    let summary = kind == "summary";
-    let first_target = targets.iter().map(|t| t.index).min().unwrap_or(0);
     s.edit(|doc, sel| {
-        let aspect = size.width / size.height.max(1.0);
-        let area = if summary {
-            Xfrm::new(size.width * 0.06, size.height * 0.26, size.width * 0.88, size.height * 0.66)
-        } else if targets.len() == 1 {
-            Xfrm::new(size.width * 0.5, size.height * 0.5, size.width * 0.45, size.height * 0.45)
-        } else {
-            Xfrm::new(size.width * 0.08, size.height * 0.12, size.width * 0.84, size.height * 0.8)
-        };
-        let boxes = grid(targets.len(), area, aspect);
         let mut shapes = vec![];
         for ((t, (png, label)), b) in targets.iter().zip(pictures).zip(boxes) {
             let media = doc.add_media(&format!("zoom-{}.png", t.index + 1), "image/png", png).ok_or_else(|| bad("insert.zoom", NO_ID_SPACE))?;
