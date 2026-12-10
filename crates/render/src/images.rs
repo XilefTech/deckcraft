@@ -1,5 +1,6 @@
 //! Decoded pictures shared by every render on this process, keyed by the media bytes' address and
-//! the requested size level and adjustments, so each picture is decoded once per size.
+//! the requested size level and adjustments, so each picture is decoded once per size. A
+//! full-size master per picture lets a size crossing resize instead of decoding again.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,11 @@ use deckcraft_model::style::PictureAdjust;
 use vello_cpu::Pixmap;
 
 const BUDGET: usize = 512 << 20;
+
+/// Budget for the full-size masters (below) that size crossings resize from: half the entries'
+/// budget, so a deck's masters don't starve the per-bucket entries. A master lost to the budget
+/// costs one re-decode at worst, never correctness.
+const MASTER_BUDGET: usize = 256 << 20;
 
 /// Largest straight-RGBA picture a decode may produce (bytes, 4 per pixel). Checked from the
 /// header before decoding and again before the conversion to RGBA, which the decoder's own
@@ -26,11 +32,24 @@ struct Entry {
     stamp: u64,
 }
 
+/// A picture's decoded pixels at their own size, before any bucket downsampling, with the
+/// adjustments already applied. A zoom animation crosses buckets as the picture grows; crossing
+/// resizes from this instead of running the codec again.
+struct Master {
+    _bytes: Arc<Vec<u8>>,
+    img: Arc<image::RgbaImage>,
+    stamp: u64,
+}
+
 #[derive(Default)]
 struct Cache {
     map: HashMap<(usize, u32, u64), Entry>,
     bytes: usize,
     clock: u64,
+    /// Full-size adjusted decodes by (bytes address, adjustments); `master_bytes` is their RGBA
+    /// size together. The least recently used go first when the budget is over.
+    masters: HashMap<(usize, u64), Master>,
+    master_bytes: usize,
     /// Failed sources by address; each holds its bytes so the address can't be reused while it
     /// is listed. `bad_order` is oldest first; `bad_bytes` their encoded size.
     bad: HashMap<usize, Arc<Vec<u8>>>,
@@ -154,6 +173,45 @@ impl Cache {
 
     fn is_bad(&self, addr: usize, bytes: &Arc<Vec<u8>>) -> bool {
         self.bad.get(&addr).is_some_and(|b| Arc::ptr_eq(b, bytes))
+    }
+
+    /// Remember the bucket entry `pm` under `key`, dropping the least recently used entries
+    /// until the budget holds (never down to the last one).
+    fn put(&mut self, key: (usize, u32, u64), bytes: &Arc<Vec<u8>>, pm: Arc<Pixmap>) {
+        self.clock += 1;
+        let clock = self.clock;
+        let n = pm.width() as usize * pm.height() as usize * 4;
+        self.bytes += n;
+        self.map.insert(key, Entry { _bytes: bytes.clone(), pm, stamp: clock });
+        while self.bytes > BUDGET && self.map.len() > 1 {
+            let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.stamp).map(|(k, _)| *k) else { break };
+            if let Some(e) = self.map.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(e.pm.width() as usize * e.pm.height() as usize * 4);
+            }
+        }
+    }
+
+    /// Remember the full-size adjusted decode `img` for these bytes and adjustments, when no
+    /// master at least as large is cached already, dropping the least recently used masters
+    /// until the budget holds (never down to the last one).
+    fn put_master(&mut self, addr: usize, akey: u64, bytes: &Arc<Vec<u8>>, img: image::RgbaImage) {
+        let side = img.width().max(img.height());
+        if let Some(old) = self.masters.get(&(addr, akey)) {
+            if side <= old.img.width().max(old.img.height()) {
+                return;
+            }
+            self.master_bytes = self.master_bytes.saturating_sub(old.img.width() as usize * old.img.height() as usize * 4);
+        }
+        self.clock += 1;
+        let clock = self.clock;
+        self.master_bytes += img.width() as usize * img.height() as usize * 4;
+        self.masters.insert((addr, akey), Master { _bytes: bytes.clone(), img: Arc::new(img), stamp: clock });
+        while self.master_bytes > MASTER_BUDGET && self.masters.len() > 1 {
+            let Some(oldest) = self.masters.iter().min_by_key(|(_, m)| m.stamp).map(|(k, _)| *k) else { break };
+            if let Some(m) = self.masters.remove(&oldest) {
+                self.master_bytes = self.master_bytes.saturating_sub(m.img.width() as usize * m.img.height() as usize * 4);
+            }
+        }
     }
 }
 
@@ -327,7 +385,8 @@ pub fn decode_for(bytes: &Arc<Vec<u8>>, want: f64, adj: &PictureAdjust) -> Optio
     }
     // Power-of-two size buckets so zooming doesn't re-decode every frame.
     let bucket = (want.max(16.0).log2().ceil() as u32).min(15);
-    let key = (addr, bucket, adjust_key(adj));
+    let akey = adjust_key(adj);
+    let key = (addr, bucket, akey);
     if let Some(pm) = with(|c| {
         c.clock += 1;
         let clock = c.clock;
@@ -339,30 +398,53 @@ pub fn decode_for(bytes: &Arc<Vec<u8>>, want: f64, adj: &PictureAdjust) -> Optio
         return Some(pm);
     }
     let target = 1u32 << bucket;
+    // The full-size adjusted decode, when one is cached: a size crossing resizes from it instead
+    // of running the codec again — those re-decodes are what made zoom animations crawl on large
+    // pictures. A metafile that outgrew its master (rasterised at an earlier, smaller bucket)
+    // falls through to a fresh decode below.
+    let master = with(|c| {
+        c.clock += 1;
+        let clock = c.clock;
+        c.masters.get_mut(&(addr, akey)).map(|m| {
+            m.stamp = clock;
+            m.img.clone()
+        })
+    });
+    if let Some(m) = &master
+        && m.width().max(m.height()) >= target
+    {
+        // Shrink to the bucket's size, as a fresh decode would: only when the picture is
+        // well over twice the bucket, so small pictures stay at their own resolution.
+        let (w, h) = m.dimensions();
+        let small = if w.max(h) > target.max(16) && w.max(h) > 4096.min(target * 2) {
+            let k = target as f64 / w.max(h) as f64;
+            let (nw, nh) = (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1));
+            Some(image::imageops::resize(m.as_ref(), nw, nh, image::imageops::FilterType::Triangle))
+        } else {
+            None
+        };
+        let pm = pixmap(small.as_ref().unwrap_or(m.as_ref()))?;
+        with(|c| c.put(key, bytes, pm.clone()));
+        return Some(pm);
+    }
     let Some(mut img) = decode_at(bytes, target) else {
         with(|c| c.mark_bad(addr, bytes));
         return None;
     };
-    let (w, h) = img.dimensions();
-    if w.max(h) > target.max(16) && w.max(h) > 4096.min(target * 2) {
-        let k = target as f64 / w.max(h) as f64;
-        let (nw, nh) = (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1));
-        img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
-    }
+    // The master carries the adjustments, so a crossing resize never applies them twice.
     apply_adjust(&mut img, adj);
     let (w, h) = img.dimensions();
-    let pm = pixmap(&img)?;
+    let small = if w.max(h) > target.max(16) && w.max(h) > 4096.min(target * 2) {
+        let k = target as f64 / w.max(h) as f64;
+        let (nw, nh) = (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1));
+        Some(image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle))
+    } else {
+        None
+    };
+    let pm = pixmap(small.as_ref().unwrap_or(&img))?;
     with(|c| {
-        c.clock += 1;
-        let n = w as usize * h as usize * 4;
-        c.bytes += n;
-        c.map.insert(key, Entry { _bytes: bytes.clone(), pm: pm.clone(), stamp: c.clock });
-        while c.bytes > BUDGET && c.map.len() > 1 {
-            let Some(oldest) = c.map.iter().min_by_key(|(_, e)| e.stamp).map(|(k, _)| *k) else { break };
-            if let Some(e) = c.map.remove(&oldest) {
-                c.bytes = c.bytes.saturating_sub(e.pm.width() as usize * e.pm.height() as usize * 4);
-            }
-        }
+        c.put_master(addr, akey, bytes, img);
+        c.put(key, bytes, pm.clone());
     });
     Some(pm)
 }
@@ -668,6 +750,33 @@ mod tests {
         let b = decode_for(&good, 64.0, &PictureAdjust::default()).expect("cached");
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!((a.width(), a.height()), (20, 10));
+    }
+
+    /// A zoom animation moves a picture through the size buckets. Crossing a bucket resizes from
+    /// the full-size master instead of running the codec again, and the master's adjustments stay
+    /// baked in exactly once.
+    #[test]
+    fn crossing_a_size_bucket_resizes_from_the_master() {
+        let bytes = Arc::new(grey_png(640, 480));
+        let addr = Arc::as_ptr(&bytes) as usize;
+        let adj = PictureAdjust { brightness: 0.4, ..Default::default() };
+        let akey = adjust_key(&adj);
+        // First shown small (bucket 7): the whole adjusted picture is kept as the master.
+        let small = decode_for(&bytes, 100.0, &adj).expect("decodes");
+        let master = with(|c| c.masters.get(&(addr, akey)).expect("the full-size decode is kept").img.clone());
+        assert_eq!(master.dimensions(), (640, 480), "the master is the whole picture");
+        // The crossing to bucket 8 asks for more pixels than the first bucket gave.
+        let big = decode_for(&bytes, 250.0, &adj).expect("decodes");
+        assert!(big.width() > small.width(), "the crossing asks for a larger bucket");
+        assert!(big.width() <= 640, "and never beyond the picture's own size");
+        // The master is the same pixels: the crossing resized from it, it did not decode again.
+        let after = with(|c| c.masters.get(&(addr, akey)).expect("the master is kept").img.clone());
+        assert!(Arc::ptr_eq(&master, &after), "the crossing did not replace the master");
+        // The adjustment is baked in once, at every bucket: both sizes show the same brightened
+        // grey, and the unadjusted picture a darker one.
+        assert_eq!(big.data()[0].r, small.data()[0].r, "the adjustment is not applied twice");
+        let plain = decode_for(&bytes, 100.0, &PictureAdjust::default()).expect("decodes");
+        assert!(plain.data()[0].r < small.data()[0].r, "the adjustment is applied at all");
     }
 
     #[test]
